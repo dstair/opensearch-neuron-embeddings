@@ -1,0 +1,6 @@
+boto3>=1.35
+# Pin to the v2 SageMaker Python SDK; v3.x reorganized modules so
+# `sagemaker.estimator` is no longer importable.
+sagemaker>=2.230,<3
+requests>=2.32
+requests-aws4auth>=1.3

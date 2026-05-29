@@ -1,0 +1,636 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  OpenSearch + SageMaker (Trainium) neural search quickstart.
+  Provisions a VPC, single-node Amazon OpenSearch Service domain (VPC-attached),
+  S3 bucket for model artifacts, IAM roles for SageMaker execution and for
+  OpenSearch to invoke SageMaker, and a small SSM-managed bastion that the
+  operator uses to reach the OpenSearch domain via port forwarding.
+
+# -----------------------------------------------------------------------------
+# Parameters
+# -----------------------------------------------------------------------------
+Parameters:
+  VpcCidr:
+    Type: String
+    Default: 10.42.0.0/16
+    Description: CIDR block for the VPC
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+
+  OperatorCidr:
+    Type: String
+    Description: >
+      Source CIDR allowed to start SSM sessions to the bastion. Use your
+      workstation's egress CIDR. Default 0.0.0.0/0 is intentionally permissive
+      because SSM sessions are still authenticated/authorized by IAM.
+    Default: 0.0.0.0/0
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+
+  EndpointName:
+    Type: String
+    Default: qwen-embedding-trn1
+    Description: Name of the SageMaker real-time endpoint (created later by scripts)
+    AllowedPattern: ^[a-zA-Z0-9-]{1,63}$
+
+  OpenSearchVersion:
+    Type: String
+    Default: OpenSearch_3.5
+    AllowedValues:
+      - OpenSearch_3.5
+      - OpenSearch_3.3
+      - OpenSearch_3.1
+
+  OpenSearchInstanceType:
+    Type: String
+    Default: m7g.medium.search
+    Description: Single-node data instance type for the OpenSearch domain
+
+  OpenSearchAdminUserName:
+    Type: String
+    Default: admin
+    Description: OpenSearch fine-grained access control administrator username
+    AllowedPattern: ^[a-zA-Z0-9_-]{3,32}$
+
+  OpenSearchAdminPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+    Description: >
+      Password for the OpenSearch admin user. Must contain uppercase,
+      lowercase, digit, and a special character per OpenSearch FGAC rules.
+
+  BastionInstanceType:
+    Type: String
+    Default: t3.micro
+    Description: Bastion instance type (small; only used to port-forward SSM sessions)
+
+  BastionAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 AMI (resolved via SSM public parameter)
+
+# -----------------------------------------------------------------------------
+# Mappings / conditions
+# -----------------------------------------------------------------------------
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # VPC + networking
+  # ---------------------------------------------------------------------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-igw
+
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 6, 8]]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-public-1
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 6, 8]]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-public-2
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 6, 8]]
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-private-1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Select [3, !Cidr [!Ref VpcCidr, 6, 8]]
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-private-2
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-public-rt
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: IgwAttach
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-nat
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-private-rt
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnet1RtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RtAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+        - !Ref PublicRouteTable
+
+  # ---------------------------------------------------------------------------
+  # S3 bucket for model artifacts and SageMaker outputs
+  # ---------------------------------------------------------------------------
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub ${AWS::StackName}-${AWS::AccountId}-artifacts
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ---------------------------------------------------------------------------
+  # OpenSearch
+  # ---------------------------------------------------------------------------
+  OpenSearchSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: OpenSearch domain SG
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-os-sg
+
+  OpenSearchIngressFromBastion:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref OpenSearchSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref BastionSecurityGroup
+      Description: HTTPS from the bastion host
+
+  OpenSearchDomain:
+    Type: AWS::OpenSearchService::Domain
+    Properties:
+      DomainName: !Sub ${AWS::StackName}-os
+      EngineVersion: !Ref OpenSearchVersion
+      ClusterConfig:
+        InstanceType: !Ref OpenSearchInstanceType
+        InstanceCount: 1
+        DedicatedMasterEnabled: false
+        ZoneAwarenessEnabled: false
+      EBSOptions:
+        EBSEnabled: true
+        VolumeType: gp3
+        VolumeSize: 50
+      EncryptionAtRestOptions:
+        Enabled: true
+      NodeToNodeEncryptionOptions:
+        Enabled: true
+      DomainEndpointOptions:
+        EnforceHTTPS: true
+        TLSSecurityPolicy: Policy-Min-TLS-1-2-2019-07
+      AdvancedSecurityOptions:
+        Enabled: true
+        InternalUserDatabaseEnabled: true
+        MasterUserOptions:
+          MasterUserName: !Ref OpenSearchAdminUserName
+          MasterUserPassword: !Ref OpenSearchAdminPassword
+      VPCOptions:
+        SubnetIds:
+          - !Ref PrivateSubnet1
+        SecurityGroupIds:
+          - !Ref OpenSearchSecurityGroup
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: '*'
+            Action: es:*
+            Resource: !Sub arn:${AWS::Partition}:es:${AWS::Region}:${AWS::AccountId}:domain/${AWS::StackName}-os/*
+
+  # ---------------------------------------------------------------------------
+  # IAM: OpenSearch -> SageMaker invoke role
+  # ---------------------------------------------------------------------------
+  OpenSearchInvokeSageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-os-invoke-sagemaker
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: opensearchservice.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeSageMakerEndpoint
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sagemaker:InvokeEndpoint
+                  - sagemaker:InvokeEndpointAsync
+                Resource:
+                  - !Sub arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/${EndpointName}
+
+  # ---------------------------------------------------------------------------
+  # IAM: SageMaker execution role (for compile training job + endpoint)
+  # ---------------------------------------------------------------------------
+  SageMakerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-sagemaker-exec
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sagemaker.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSageMakerFullAccess
+      Policies:
+        - PolicyName: ArtifactBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt ArtifactBucket.Arn
+                  - !Sub ${ArtifactBucket.Arn}/*
+
+  # ---------------------------------------------------------------------------
+  # Bastion (small EC2 used for SSM port-forwarding to OpenSearch)
+  # ---------------------------------------------------------------------------
+  BastionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Bastion SG (egress only; SSM in via service)
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: Allow all egress (needed for SSM and HTTPS to OpenSearch)
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-bastion-sg
+
+  BastionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-bastion-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: BastionWiringPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadStackOutputs
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackResource
+                Resource: '*'
+              - Sid: ReadArtifactBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt ArtifactBucket.Arn
+                  - !Sub ${ArtifactBucket.Arn}/*
+              # OpenSearch ML Commons rejects connector creation if the caller
+              # cannot pass the connector role to the SageMaker invocation
+              # principal. The wiring scripts call the OpenSearch HTTP API
+              # signed as this bastion role, so it needs iam:PassRole on the
+              # connector role.
+              - Sid: PassConnectorRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt OpenSearchInvokeSageMakerRole.Arn
+              # Wiring + ingest scripts call the VPC OpenSearch endpoint
+              # directly with SigV4 signing; without es:ESHttp* the requests
+              # are rejected as "User: anonymous".
+              - Sid: CallOpenSearch
+                Effect: Allow
+                Action:
+                  - es:ESHttp*
+                Resource: !Sub arn:${AWS::Partition}:es:${AWS::Region}:${AWS::AccountId}:domain/${AWS::StackName}-os/*
+
+  BastionInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub ${AWS::StackName}-bastion-ip
+      Roles:
+        - !Ref BastionRole
+
+  BastionInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref BastionInstanceType
+      ImageId: !Ref BastionAmiId
+      IamInstanceProfile: !Ref BastionInstanceProfile
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref BastionSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-bastion
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -e
+          dnf update -y || yum update -y || true
+
+  # ---------------------------------------------------------------------------
+  # VPC cleanup helper (handles GuardDuty-injected resources on stack delete)
+  # Adapted from the user's reference template.
+  # ---------------------------------------------------------------------------
+  VPCCleanupFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: VPCCleanup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeVpcEndpoints
+                  - ec2:DeleteVpcEndpoints
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DeleteSecurityGroup
+                  - ec2:DescribeNetworkInterfaces
+                Resource: '*'
+
+  VPCCleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: index.lambda_handler
+      Role: !GetAtt VPCCleanupFunctionRole.Arn
+      Runtime: python3.12
+      Timeout: 300
+      Code:
+        ZipFile: |
+          import json, time, traceback, urllib.request
+          import boto3
+
+          SUCCESS = "SUCCESS"
+          FAILED = "FAILED"
+
+          def _send(event, context, status, data, physical_id):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": f"See CloudWatch Logs: {context.log_stream_name}",
+                  "PhysicalResourceId": physical_id,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "NoEcho": False,
+                  "Data": data,
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  url=event["ResponseURL"],
+                  data=body,
+                  method="PUT",
+                  headers={"content-type": "", "content-length": str(len(body))},
+              )
+              with urllib.request.urlopen(req) as r:
+                  print("response status:", r.status)
+
+          def lambda_handler(event, context):
+              status = SUCCESS
+              data = {}
+              physical_id = event.get("PhysicalResourceId") or "vpc-cleanup"
+              try:
+                  if event.get("RequestType") != "Delete":
+                      _send(event, context, SUCCESS, {"msg": "noop"}, physical_id)
+                      return
+                  ec2 = boto3.client("ec2")
+                  vpc_id = event["ResourceProperties"]["VpcId"]
+                  endpoints = ec2.describe_vpc_endpoints(
+                      Filters=[{"Name": "vpc-id", "Values": [vpc_id]}])["VpcEndpoints"]
+                  for ep in endpoints:
+                      try:
+                          ec2.delete_vpc_endpoints(VpcEndpointIds=[ep["VpcEndpointId"]])
+                      except Exception as e:
+                          print(f"endpoint delete: {e}")
+                  if endpoints:
+                      time.sleep(5)
+                  for sg in ec2.describe_security_groups(
+                          Filters=[{"Name": "vpc-id", "Values": [vpc_id]}])["SecurityGroups"]:
+                      if sg["GroupName"] == "default":
+                          continue
+                      enis = ec2.describe_network_interfaces(
+                          Filters=[{"Name": "group-id", "Values": [sg["GroupId"]]}])["NetworkInterfaces"]
+                      if enis:
+                          continue
+                      try:
+                          ec2.delete_security_group(GroupId=sg["GroupId"])
+                      except Exception as e:
+                          print(f"sg delete: {e}")
+                  data = {"msg": "cleaned"}
+              except Exception:
+                  print(traceback.format_exc())
+                  data = {"msg": "cleanup error (non-fatal)"}
+              finally:
+                  try:
+                      _send(event, context, status, data, physical_id)
+                  except Exception:
+                      print(traceback.format_exc())
+
+  VPCCleanup:
+    Type: AWS::CloudFormation::CustomResource
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      ServiceToken: !GetAtt VPCCleanupFunction.Arn
+      VpcId: !Ref VPC
+
+# -----------------------------------------------------------------------------
+# Outputs
+# -----------------------------------------------------------------------------
+Outputs:
+  StackRegion:
+    Description: Region where this stack is deployed
+    Value: !Ref AWS::Region
+
+  VpcId:
+    Description: VPC ID
+    Value: !Ref VPC
+    Export:
+      Name: !Sub ${AWS::StackName}-VpcId
+
+  PrivateSubnet1Id:
+    Description: Private subnet 1 (OpenSearch)
+    Value: !Ref PrivateSubnet1
+    Export:
+      Name: !Sub ${AWS::StackName}-PrivateSubnet1Id
+
+  ArtifactBucketName:
+    Description: S3 bucket for model artifacts
+    Value: !Ref ArtifactBucket
+    Export:
+      Name: !Sub ${AWS::StackName}-ArtifactBucketName
+
+  OpenSearchDomainEndpoint:
+    Description: OpenSearch domain endpoint (VPC-internal hostname)
+    Value: !GetAtt OpenSearchDomain.DomainEndpoint
+    Export:
+      Name: !Sub ${AWS::StackName}-OpenSearchDomainEndpoint
+
+  OpenSearchDomainArn:
+    Description: OpenSearch domain ARN
+    Value: !GetAtt OpenSearchDomain.Arn
+
+  OpenSearchInvokeSageMakerRoleArn:
+    Description: IAM role OpenSearch assumes to invoke the SageMaker endpoint
+    Value: !GetAtt OpenSearchInvokeSageMakerRole.Arn
+    Export:
+      Name: !Sub ${AWS::StackName}-OpenSearchInvokeSageMakerRoleArn
+
+  SageMakerExecutionRoleArn:
+    Description: IAM role assumed by SageMaker training jobs and the inference endpoint
+    Value: !GetAtt SageMakerExecutionRole.Arn
+    Export:
+      Name: !Sub ${AWS::StackName}-SageMakerExecutionRoleArn
+
+  EndpointName:
+    Description: SageMaker endpoint name (created later by scripts)
+    Value: !Ref EndpointName
+    Export:
+      Name: !Sub ${AWS::StackName}-EndpointName
+
+  BastionInstanceId:
+    Description: Bastion EC2 instance ID (use with `aws ssm start-session`)
+    Value: !Ref BastionInstance
+    Export:
+      Name: !Sub ${AWS::StackName}-BastionInstanceId
+
+  StartPortForwardCommand:
+    Description: Command to start an SSM port-forward from your workstation to OpenSearch via the bastion
+    Value: !Sub |
+      aws ssm start-session --region ${AWS::Region} --target ${BastionInstance} \
+        --document-name AWS-StartPortForwardingSessionToRemoteHost \
+        --parameters host="${OpenSearchDomain.DomainEndpoint}",portNumber="443",localPortNumber="9443"

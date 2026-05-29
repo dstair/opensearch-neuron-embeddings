@@ -1,0 +1,58 @@
+{
+  "endpoint": "qwen-0p6b-bs4-bench",
+  "batch_size": 4,
+  "timestamp": "2026-05-23T16:17:02Z",
+  "num_passages": 100000,
+  "cold_start_ms": 188.91,
+  "latency": {
+    "n_requests": 100,
+    "batch_size": 4,
+    "p50_ms": 465.63,
+    "p95_ms": 471.22,
+    "p99_ms": 482.57,
+    "mean_ms": 466.48,
+    "docs_per_sec": 8.57
+  },
+  "throughput": [
+    {
+      "concurrency": 1,
+      "batch_size": 4,
+      "duration_sec": 30.2,
+      "total_docs": 260,
+      "total_requests": 65,
+      "errors": 0,
+      "docs_per_sec": 8.61,
+      "requests_per_sec": 2.15
+    },
+    {
+      "concurrency": 2,
+      "batch_size": 4,
+      "duration_sec": 30.5,
+      "total_docs": 268,
+      "total_requests": 67,
+      "errors": 0,
+      "docs_per_sec": 8.79,
+      "requests_per_sec": 2.2
+    },
+    {
+      "concurrency": 4,
+      "batch_size": 4,
+      "duration_sec": 31.4,
+      "total_docs": 276,
+      "total_requests": 69,
+      "errors": 0,
+      "docs_per_sec": 8.79,
+      "requests_per_sec": 2.2
+    },
+    {
+      "concurrency": 8,
+      "batch_size": 4,
+      "duration_sec": 33.6,
+      "total_docs": 296,
+      "total_requests": 74,
+      "errors": 0,
+      "docs_per_sec": 8.81,
+      "requests_per_sec": 2.2
+    }
+  ]
+}

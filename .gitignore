@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pem
+.envrc
+.env
+.idea/
+.vscode/
+*.tar.gz
+/tmp/
+/scratch/
+.venv/
+.secrets/
+.pytest_cache/
+AGENT.md
+PLAN.md
+benchmark/data/

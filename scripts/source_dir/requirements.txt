@@ -1,0 +1,11 @@
+# NeuronModelForEmbedding is only exported from optimum-neuron starting in 0.4.5,
+# which requires transformers ~= 4.57.1 — newer than what the DLC ships.
+#
+# We do *not* request the [neuronx] extra. The training DLC already has a
+# bundled neuronx-cc whose version matches the inference DLC; the
+# [neuronx] extra would pin neuronx-cc==2.21.33363.0, which is newer than
+# what the inference DLC ships, and optimum-neuron's runtime compatibility
+# check would then refuse to load the saved model at serve time.
+optimum-neuron>=0.4.5
+huggingface_hub>=0.26
+sentencepiece
